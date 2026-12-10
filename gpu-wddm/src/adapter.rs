@@ -1201,6 +1201,8 @@ pub struct Adapter {
     /// Callback data needed to rebuild the transport after a TDR reset.
     start_info: Option<DXGK_START_INFO>,
     start_interface: Option<DXGKRNL_INTERFACE>,
+    /// Gates DIRQL ISR and DPC access to `state` during StopDevice/TDR teardown.
+    interrupts_enabled: AtomicBool,
 }
 
 pub const PAGING_DMA_BUFFER_SIZE: u32 = 128 * 1024;
@@ -1332,6 +1334,7 @@ impl Adapter {
             thermal_worker: None,
             start_info: None,
             start_interface: None,
+            interrupts_enabled: AtomicBool::new(false),
         }? NtStatus)
     }
 
@@ -1555,6 +1558,7 @@ impl Adapter {
             source_target_map <- init_array_from_fn(|_| SmallVec::new()),
         }? NtStatus))?;
 
+        self.interrupts_enabled.store(true, Ordering::Release);
         let state = self.state.as_mut().unwrap();
         crate::bringup::record("StartStage", 8);
         state.queue_handler.start_handler_thread()?;
@@ -2384,6 +2388,26 @@ impl Adapter {
         }
     }
 
+    fn disable_interrupts_synchronized(&self) {
+        extern "C" fn sync_disable(ctx: PVOID) -> BOOLEAN {
+            let flag = unsafe { &*(ctx as *const AtomicBool) };
+            flag.store(false, Ordering::SeqCst);
+            true as _
+        }
+        if let Some(state) = self.state.as_ref() {
+            let _ = state.queue_handler.dxgk_interface().synchronize_execution(
+                sync_disable,
+                (&self.interrupts_enabled as *const AtomicBool) as PVOID,
+                0,
+            );
+        }
+        self.interrupts_enabled.store(false, Ordering::SeqCst);
+        // DxgkCbSynchronizeExecution only synchronizes with the DIRQL ISR, not an
+        // in-flight handle_dpc() already executing on another core. Drain all queued
+        // and running DPCs before tearing down `self.state`.
+        unsafe { wdk::wdm::KeFlushQueuedDpcs(); }
+    }
+
     pub fn stop(&mut self) -> Result<(), NtStatus> {
         trace!("{}", function!());
 
@@ -2395,6 +2419,10 @@ impl Adapter {
         } else {
             Ok(())
         };
+        self.disable_interrupts_synchronized();
+        if let Some(state) = self.state.as_mut() {
+            state.queue_handler.begin_reset();
+        }
         // take would overflow the stack lol, safe language btw
         self.state.clear();
 
@@ -2419,6 +2447,7 @@ impl Adapter {
         };
         crate::bringup::record("TdrResetStage", 3);
 
+        self.disable_interrupts_synchronized();
         if let Some(state) = self.state.as_mut() {
             crate::bringup::record("TdrResetStage", 4);
             state.queue_handler.begin_reset();
@@ -2461,6 +2490,9 @@ impl Adapter {
 
     pub fn handle_interrupt(&mut self, msg: u32) -> bool {
         //trace!("{}", function!());
+        if !self.interrupts_enabled.load(Ordering::Acquire) {
+            return false;
+        }
         let Ok(state) = check_state_mut!(self) else {
             return false;
         };
@@ -2478,6 +2510,9 @@ impl Adapter {
 
     pub fn handle_dpc(&self) {
         //trace!("{}", function!());
+        if !self.interrupts_enabled.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(state) = check_state!(self) else {
             return;
         };
@@ -3884,4 +3919,10 @@ impl Adapter {
         Ok(())
     }
 
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
